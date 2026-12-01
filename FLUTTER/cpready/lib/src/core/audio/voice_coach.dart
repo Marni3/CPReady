@@ -209,7 +209,6 @@ class AssetVoiceCoach implements VoiceCoach {
     // Reserve the playback slot synchronously, before the first await.
     // This prevents simultaneous play() requests from starting together.
     _isSpeaking = true;
-    onCueStart?.call(cueCode);
 
     final int generation = ++_playGeneration;
     final Stopwatch stopwatch = Stopwatch()..start();
@@ -248,6 +247,8 @@ class AssetVoiceCoach implements VoiceCoach {
       if (_disposed || generation != _playGeneration) {
         return;
       }
+
+      onCueStart?.call(cueCode);
 
       if (kDebugMode) {
         debugPrint(

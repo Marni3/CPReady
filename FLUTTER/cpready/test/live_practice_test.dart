@@ -251,36 +251,44 @@ void main() {
     controller.dispose();
   });
 
-  testWidgets('a cue repeated by the 5 Hz heartbeat plays once', (
+  testWidgets('app coaching ignores firmware cues and repeated heartbeats', (
     WidgetTester tester,
   ) async {
     final controller = FakeBleController();
     final repository = FakeSessionRepository();
     final coach = RecordingVoiceCoach();
-    // The cue gate reads this clock; it advances with every pump below, so
-    // the gate's 1 s duplicate window really expires during the test.
     DateTime now = DateTime(2026);
     await tester.pumpWidget(
       _harness(controller, repository, voiceCoach: coach, cueClock: () => now),
     );
     await tester.pump();
 
-    Future<void> deliverAndWait(CprMetrics packet) async {
-      controller.debugDeliver(packet);
-      await tester.pump(const Duration(milliseconds: 300));
-      now = now.add(const Duration(milliseconds: 300));
+    Future<void> stroke(int count, {double depth = 4.0, int cue = 0}) async {
+      now = now.add(const Duration(milliseconds: 550));
+      await _deliver(tester, controller, _live(count: count, depthCm: depth, cue: cue));
     }
 
-    // Older firmware repeats the cue code in every packet until the next
-    // stroke; here it stays for 1.8 s, longer than the 1 s duplicate window.
+    await stroke(1, depth: 5.5, cue: AppBleConfig.cuePushHarder);
+    expect(coach.played, isEmpty);
+    await stroke(2);
     for (int i = 0; i < 6; i++) {
-      await deliverAndWait(_live(count: 6, cue: AppBleConfig.cuePushHarder));
+      await _deliver(tester, controller, _live(count: 2, depthCm: 4.0));
     }
+    await stroke(3);
+    expect(coach.played, isEmpty);
+    await stroke(4);
     expect(coach.played, <int>[AppBleConfig.cuePushHarder]);
+    await stroke(5);
+    await stroke(6);
+    expect(coach.played, hasLength(1));
 
-    // A later, separate cue of the same kind still plays.
-    await deliverAndWait(_live(count: 7));
-    await deliverAndWait(_live(count: 8, cue: AppBleConfig.cuePushHarder));
+    // Three correct strokes reset the same-error cooldown.
+    for (int count = 7; count <= 9; count++) {
+      await stroke(count, depth: 5.5);
+    }
+    for (int count = 10; count <= 12; count++) {
+      await stroke(count);
+    }
     expect(coach.played, <int>[
       AppBleConfig.cuePushHarder,
       AppBleConfig.cuePushHarder,

@@ -36,11 +36,17 @@ class LiveCoachingConfig {
   /// Minimum consecutive strokes with the same error required to trigger a cue.
   final int consecutiveErrorStrokes;
 
-  /// Sustained time window (ms) with the same error that also triggers a cue.
+  /// Retained for configuration compatibility; cues now require a stroke streak.
   final int sustainedErrorWindowMs;
 
   /// Minimum cooldown interval (ms) between any two spoken coaching prompts.
   final int promptCooldownMs;
+
+  /// Repeat interval for an unresolved error.
+  final int sameErrorCooldownMs;
+
+  /// Consecutive valid, on-target strokes needed to re-arm an error cue.
+  final int recoveryStrokes;
 
   /// Sustained on-target duration (ms) required before positive praise
   /// ("Correct compressions") is spoken.
@@ -65,13 +71,15 @@ class LiveCoachingConfig {
   const LiveCoachingConfig({
     this.consecutiveErrorStrokes = 5,
     this.sustainedErrorWindowMs = 3000,
-    this.promptCooldownMs = 5000,
-    this.positivePraiseIntervalMs = 15000,
+    this.promptCooldownMs = 4000,
+    this.sameErrorCooldownMs = 15000,
+    this.recoveryStrokes = 3,
+    this.positivePraiseIntervalMs = 20000,
     this.targetDepthMinCm = AppTargets.depthMinCm,
     this.targetDepthMaxCm = AppTargets.depthMaxCm,
     this.targetRateMinCpm = AppTargets.rateMinCpm,
     this.targetRateMaxCpm = AppTargets.rateMaxCpm,
-    this.allowEstimatedRecoilPrompts = false,
+    this.allowEstimatedRecoilPrompts = true,
   });
 }
 
@@ -80,6 +88,10 @@ class LiveCoachingConfig {
 class LiveCoachingController {
   final LiveCoachingConfig config;
   final DateTime Function() _clock;
+
+  final Map<int, DateTime> _lastDeliveredCue = <int, DateTime>{};
+
+  final Map<int, int> _recoveryStreaks = <int, int>{};
 
   int _lastEvaluatedStrokeCount = 0;
   DateTime? _lastPromptAt;
@@ -106,6 +118,8 @@ class LiveCoachingController {
   /// Resets all streak counters and timers at the start of a session.
   void reset() {
     _lastEvaluatedStrokeCount = 0;
+    _lastDeliveredCue.clear();
+    _recoveryStreaks.clear();
     _lastPromptAt = null;
     _lastPraiseAt = null;
     _targetStartAt = null;
@@ -113,6 +127,7 @@ class LiveCoachingController {
   }
 
   void _clearAllStreaks() {
+    _recoveryStreaks.clear();
     _leaningStreak = 0;
     _shallowStreak = 0;
     _deepStreak = 0;
@@ -130,6 +145,29 @@ class LiveCoachingController {
     _deepStreak = 0;
     _shallowStartAt = null;
     _deepStartAt = null;
+  }
+
+  void _trackRecovery(int cue, bool onTarget) {
+    if (!onTarget) {
+      _recoveryStreaks.remove(cue);
+      return;
+    }
+    final streak = (_recoveryStreaks[cue] ?? 0) + 1;
+    _recoveryStreaks[cue] = streak;
+    if (streak >= config.recoveryStrokes) {
+      _lastDeliveredCue.remove(cue);
+    }
+  }
+
+  /// Called only after a cue has successfully started playback.
+  void markCuePlayed(int cueCode) {
+    final now = _clock();
+    _lastDeliveredCue[cueCode] = now;
+    _lastPromptAt = now;
+    if (cueCode == AppBleConfig.cueGoodJob) {
+      _lastPraiseAt = now;
+      _targetStartAt = now;
+    }
   }
 
   /// Evaluates a live [metrics] packet and returns a cue code from
@@ -154,21 +192,26 @@ class LiveCoachingController {
     if (count <= 0 || count <= _lastEvaluatedStrokeCount) {
       return 0;
     }
+    if (count > _lastEvaluatedStrokeCount + 1) {
+      _clearAllStreaks();
+      _targetStartAt = null;
+    }
     _lastEvaluatedStrokeCount = count;
 
     final DateTime now = _clock();
 
     // Initialize grace timers on the first compression of the session.
-    _lastPromptAt ??= now;
     _lastPraiseAt ??= now;
 
     // A post-pause stroke or sub-period bounce resets error streaks.
     if (metrics.isFirstStroke) {
       _clearAllStreaks();
-      _targetStartAt = now;
+      _targetStartAt = null;
       return 0;
     }
     if (metrics.isSubPeriodBounce) {
+      _clearAllStreaks();
+      _targetStartAt = null;
       return 0;
     }
 
@@ -197,11 +240,22 @@ class LiveCoachingController {
     final bool isOnTarget = !rhythmUnsteady &&
         depthKnown &&
         rateValid &&
-        !isLeaning &&
+        metrics.recoilComplete &&
         !isShallow &&
         !isTooDeep &&
         !isSlow &&
         !isFast;
+
+    // Recovery requires valid readings within the metric's target range.
+    final depthRecovered = !rhythmUnsteady && depthKnown &&
+        !isShallow && !isTooDeep;
+    final rateRecovered = rateValid && !isSlow && !isFast;
+    _trackRecovery(AppBleConfig.cuePushHarder, depthRecovered);
+    _trackRecovery(AppBleConfig.cuePushShallower, depthRecovered);
+    _trackRecovery(AppBleConfig.cueSpeedUp, rateRecovered);
+    _trackRecovery(AppBleConfig.cueSlowDown, rateRecovered);
+    _trackRecovery(AppBleConfig.cueReleaseFully,
+        recoilTrusted && metrics.recoilComplete);
 
     // 2. Update persistence timers and streak counters
     if (isLeaning) {
@@ -253,88 +307,57 @@ class LiveCoachingController {
     // Keep tracking errors while audio is busy or muted,
     // but do not consume the cooldown or reset error streaks.
     if (!allowPrompt) return 0;
-
-    // 3. Enforce minimum cooldown window between any two spoken prompts
-    if (now.difference(_lastPromptAt!).inMilliseconds <
-        config.promptCooldownMs) {
-      return 0;
-    }
+    final lastPrompt = _lastPromptAt;
+    if (lastPrompt != null && now.difference(lastPrompt).inMilliseconds < config.promptCooldownMs) return 0;
 
     bool isSustained(DateTime? startAt, int streak) {
-      if (streak >= config.consecutiveErrorStrokes) return true;
-      if (startAt != null &&
-          now.difference(startAt).inMilliseconds >=
-              config.sustainedErrorWindowMs) {
-        return true;
-      }
-      return false;
+      return streak >= config.consecutiveErrorStrokes;
     }
 
-    // 4. Priority Arbitration
-    // Priority 1: Incomplete chest recoil (when force sensor / trusted recoil is active)
+    // Build currently valid candidates from the latest compression.
+    // Priority order breaks ties for errors that have never been announced.
+    final candidates = <int>[];
     if (isSustained(_leaningStartAt, _leaningStreak)) {
-      _lastPromptAt = now;
-      _leaningStreak = 0;
-      _leaningStartAt = null;
-      return AppBleConfig.cueReleaseFully;
+      candidates.add(AppBleConfig.cueReleaseFully);
     }
-
-    // Priority 2 (when unsteady) / Priority 3 (when steady): Rate coaching
-    // When rhythm is unsteady, rate cues take priority to stabilize cadence.
-    if (rhythmUnsteady) {
-      if (isSustained(_slowRateStartAt, _slowRateStreak)) {
-        _lastPromptAt = now;
-        _slowRateStreak = 0;
-        _slowRateStartAt = null;
-        return AppBleConfig.cueSpeedUp;
-      }
-      if (isSustained(_fastRateStartAt, _fastRateStreak)) {
-        _lastPromptAt = now;
-        _fastRateStreak = 0;
-        _fastRateStartAt = null;
-        return AppBleConfig.cueSlowDown;
-      }
-      return 0;
-    }
-
-    // Priority 2 (when steady): Compression Depth
-    if (isSustained(_shallowStartAt, _shallowStreak)) {
-      _lastPromptAt = now;
-      _shallowStreak = 0;
-      _shallowStartAt = null;
-      return AppBleConfig.cuePushHarder;
-    }
-    if (isSustained(_deepStartAt, _deepStreak)) {
-      _lastPromptAt = now;
-      _deepStreak = 0;
-      _deepStartAt = null;
-      return AppBleConfig.cuePushShallower;
-    }
-
-    // Priority 3 (when steady): Compression Rate
     if (isSustained(_slowRateStartAt, _slowRateStreak)) {
-      _lastPromptAt = now;
-      _slowRateStreak = 0;
-      _slowRateStartAt = null;
-      return AppBleConfig.cueSpeedUp;
+      candidates.add(AppBleConfig.cueSpeedUp);
     }
     if (isSustained(_fastRateStartAt, _fastRateStreak)) {
-      _lastPromptAt = now;
-      _fastRateStreak = 0;
-      _fastRateStartAt = null;
-      return AppBleConfig.cueSlowDown;
+      candidates.add(AppBleConfig.cueSlowDown);
+    }
+    if (!rhythmUnsteady) {
+      if (isSustained(_shallowStartAt, _shallowStreak)) {
+        candidates.add(AppBleConfig.cuePushHarder);
+      }
+      if (isSustained(_deepStartAt, _deepStreak)) {
+        candidates.add(AppBleConfig.cuePushShallower);
+      }
     }
 
-    // Priority 4: Positive reinforcement ("Correct compressions") every 15s on target
+    // A prompt can repeat after the same-error cooldown, but a different unresolved
+    // error can take its turn after the controller's three-second global gap.
+    final eligible = candidates.where((cue) {
+      final last = _lastDeliveredCue[cue];
+      return last == null || now.difference(last).inMilliseconds >= config.sameErrorCooldownMs;
+    }).toList();
+    eligible.sort((a, b) {
+      final aTime = _lastDeliveredCue[a];
+      final bTime = _lastDeliveredCue[b];
+      if (aTime == null && bTime != null) return -1;
+      if (bTime == null && aTime != null) return 1;
+      if (aTime == null && bTime == null) return candidates.indexOf(a).compareTo(candidates.indexOf(b));
+      final order = aTime!.compareTo(bTime!);
+      return order != 0 ? order : candidates.indexOf(a).compareTo(candidates.indexOf(b));
+    });
+    if (eligible.isNotEmpty) return eligible.first;
+
     if (isOnTarget &&
         _targetStartAt != null &&
         now.difference(_targetStartAt!).inMilliseconds >=
             config.positivePraiseIntervalMs &&
         now.difference(_lastPraiseAt!).inMilliseconds >=
             config.positivePraiseIntervalMs) {
-      _lastPromptAt = now;
-      _lastPraiseAt = now;
-      _targetStartAt = now;
       return AppBleConfig.cueGoodJob;
     }
 

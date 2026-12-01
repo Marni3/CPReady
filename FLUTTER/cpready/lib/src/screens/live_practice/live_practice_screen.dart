@@ -15,7 +15,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -24,7 +23,6 @@ import '../../core/app_scope.dart';
 import '../../core/audio/live_coaching_controller.dart';
 import '../../core/audio/metronome.dart';
 import '../../core/audio/voice_coach.dart';
-import '../../core/audio/voice_cue_gate.dart';
 import '../../core/ble/ble_controller.dart';
 import '../../core/feedback/metric_feedback.dart';
 import '../../core/history/history_revision.dart';
@@ -54,7 +52,7 @@ class LivePracticeScreen extends StatefulWidget {
   /// Metronome pace chosen on Practice Setup, in beats per minute.
   final int metronomeTempoBpm;
 
-  /// Clock for the voice-cue gate. Widget tests pass one that follows the
+  /// Clock for the voice coaching controller. Widget tests pass one that follows the
   /// pumped time; the app leaves it null and uses the wall clock.
   @visibleForTesting
   final DateTime Function()? cueClock;
@@ -155,8 +153,7 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
   late final Metronome _metronome = widget.metronome ?? AssetMetronome();
 
   Timer? _beatTimer;
-  Stopwatch? _beatClock;
-  int _nextBeatNumber = 0;
+  int _metronomeGeneration = 0;
   bool _metronomeRunning = false;
 
   /// App-side dynamic voice coaching engine (suppresses depth cues when unsteady).
@@ -165,25 +162,6 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
 
   /// Rolling-median depth stabilizer for unsteady live display.
   final LiveDepthStabilizer _depthStabilizer = LiveDepthStabilizer();
-
-  /// Duplicate and overlap guard for the firmware's cue codes.
-  late final VoiceCueGate _cueGate = VoiceCueGate(clock: widget.cueClock);
-
-  /// Per-cue last-played timestamps for cooldown gating.
-  final Map<int, DateTime> _cueLastPlayedAt = <int, DateTime>{};
-
-  /// Minimum gap (seconds) between replays of the same cue code.
-  static const Map<int, int> _cueCooldownSeconds = <int, int>{
-    AppBleConfig.cuePushHarder: 3,
-    AppBleConfig.cuePushShallower: 3,
-    AppBleConfig.cueReleaseFully: 5,
-    AppBleConfig.cueSpeedUp: 4,
-    AppBleConfig.cueSlowDown: 4,
-    AppBleConfig.cueGoodJob: 15,
-  };
-
-  /// Whether a voice cue is currently speaking (used for interrupt logic).
-  bool _voicePlaying = false;
 
   @override
   void didChangeDependencies() {
@@ -196,11 +174,11 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
     _repository = AppScope.history(context);
     _coach = AppScope.voice(context);
     _coach!.onCueStart = (cueCode) {
-      if (mounted) setState(() => _voicePlaying = true);
+      if (mounted && !_ending && !_finished && !_muted) {
+        _coachingController.markCuePlayed(cueCode);
+      }
     };
-    _coach!.onCueComplete = (cueCode) {
-      if (mounted) setState(() => _voicePlaying = false);
-    };
+    _coach!.onCueComplete = null;
     unawaited(
       _coach!.preload().catchError((Object error) {
         debugPrint('Voice cue preload failed: $error');
@@ -691,101 +669,21 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
     }
 
    
-    // Dynamic app-side voice coaching.
-    // Per-cue cooldowns allow each cue family a fair chance to play; priority
-    // ordering (Release > Rate > Depth > Praise) resolves simultaneous cues.
-    // A new cue interrupts a currently-playing cue immediately.
+    // Evaluate every realtime packet, even while audio is busy.
+    // Only the app-side controller selects cues; never queue or interrupt.
     if (realtime) {
-      final now = DateTime.now();
-      final bool canSpeak =
-          !_muted &&
+      final bool canSpeak = !_muted &&
           !_ending &&
           !_finished &&
-          _coach != null;
-
-      // Evaluate cues from the coaching controller.
-      final int controllerCue = _coachingController.evaluate(
+          _coach != null &&
+          !_coach!.isBusy;
+      final int cue = _coachingController.evaluate(
         metrics,
         cadenceWarningActive: _cadenceWarning,
         allowPrompt: canSpeak,
       );
-
-      // Determine candidate cues from controller output and firmware cues.
-      int? primaryCue;
-      int? firmwareCue;
-
-      if (metrics.audioPromptCode != 0) {
-        final bool suppressLegacyDepth = _cadenceWarning &&
-            (metrics.audioPromptCode ==
-                    AppBleConfig.cuePushHarder ||
-                metrics.audioPromptCode ==
-                    AppBleConfig.cuePushShallower);
-
-        firmwareCue = suppressLegacyDepth
-            ? 0
-            : metrics.audioPromptCode;
-      } else {
-        primaryCue = controllerCue;
-      }
-
-      // Priority resolution: Release > Rate > Depth > Praise.
-      // Only one cue may be selected per packet.
-      int? selectedCue;
-      final List<int?> candidates = <int?>[firmwareCue, primaryCue]
-        ..removeWhere((c) => c == null || c == 0);
-
-      if (candidates.isNotEmpty) {
-        // Sort by priority: Release(3) > Rate(4,5) > Depth(1,2) > Praise(6)
-        candidates.sort((a, b) {
-          final pa = _cuePriority(a!);
-          final pb = _cuePriority(b!);
-          return pa.compareTo(pb); // lower number = higher priority
-        });
-        selectedCue = candidates.first;
-      }
-
-      // Per-cue cooldown check.
-      bool cooldownOK = true;
-      if (selectedCue != null) {
-        final int cooldownSec = _cueCooldownSeconds[selectedCue] ?? 3;
-        final DateTime? lastPlayed = _cueLastPlayedAt[selectedCue];
-        if (lastPlayed != null) {
-          final elapsed = now.difference(lastPlayed).inSeconds;
-          if (elapsed < cooldownSec) {
-            cooldownOK = false;
-          }
-        }
-      }
-
-      final bool newCue = selectedCue != null &&
-          selectedCue != 0 &&
-          cooldownOK;
-
-      if (newCue && selectedCue != 0 && kDebugMode) {
-        debugPrint(
-          'Voice cue $selectedCue received at '
-          '${DateTime.now().toIso8601String()}',
-        );
-      }
-
-      if (newCue &&
-          selectedCue != 0 &&
-          canSpeak &&
-          _cueGate.allows(selectedCue)) {
-        if (kDebugMode) {
-          debugPrint(
-            'Voice cue $selectedCue accepted at '
-            '${DateTime.now().toIso8601String()}',
-          );
-        }
-
-        // Immediate interrupt: stop any currently playing cue.
-        if (_voicePlaying) {
-          unawaited(_coach?.stop());
-        }
-
-        _cueLastPlayedAt[selectedCue] = now;
-        unawaited(_coach!.play(selectedCue));
+      if (canSpeak && cue != 0) {
+        unawaited(_coach!.play(cue));
       }
     }
   }
@@ -793,25 +691,6 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
   void _toggleMute() {
     setState(() => _muted = !_muted);
     if (_muted) unawaited(_coach?.stop());
-  }
-
-  /// Priority ranking for cue arbitration: lower number = higher priority.
-  /// Order: Release(3) > Rate(4,5) > Depth(1,2) > Praise(6).
-  static int _cuePriority(int cueCode) {
-    switch (cueCode) {
-      case AppBleConfig.cueReleaseFully: // 3 - Release chest completely
-        return 1;
-      case AppBleConfig.cueSpeedUp:    // 4
-      case AppBleConfig.cueSlowDown:   // 5
-        return 2;
-      case AppBleConfig.cuePushHarder: // 1
-      case AppBleConfig.cuePushShallower: // 2
-        return 3;
-      case AppBleConfig.cueGoodJob:    // 6
-        return 4;
-      default:
-        return 5;
-    }
   }
 
   /// Applies the remembered on/off choice. The first frame already shows the
@@ -852,62 +731,79 @@ class _LivePracticeScreenState extends State<LivePracticeScreen> {
   }
 
  
-void _startMetronome() {
-  _beatTimer?.cancel();
 
-  _metronomeRunning = true;
-  _beatClock = Stopwatch()..start();
-  _nextBeatNumber = 1;
+  Future<void> _startMetronome() async {
+    _beatTimer?.cancel();
+    _metronomeRunning = true;
 
-  unawaited(_metronome.tick());
-  _scheduleNextBeat();
-}
+    final int generation = ++_metronomeGeneration;
 
-void _scheduleNextBeat() {
-  _beatTimer?.cancel();
+    try {
+      await _metronome.preload();
+    } catch (error) {
+      debugPrint('Metronome start failed: $error');
 
-  final Stopwatch? clock = _beatClock;
-  if (!mounted || !_metronomeRunning || clock == null) return;
+      if (generation == _metronomeGeneration) {
+        _stopMetronome();
+      }
+      return;
+    }
 
-  final int intervalMs =
-      AppMetronome.beatInterval(widget.metronomeTempoBpm).inMilliseconds;
-  if (intervalMs <= 0) return;
-
-  final int elapsedMs = clock.elapsedMilliseconds;
-
-  while (_nextBeatNumber * intervalMs <= elapsedMs) {
-    _nextBeatNumber++;
-  }
-
-  final int targetMs = _nextBeatNumber * intervalMs;
-  final int waitMs = targetMs - elapsedMs;
-
-  _beatTimer = Timer(Duration(milliseconds: waitMs), () {
-    if (!mounted || !_metronomeRunning) return;
-
-    _syncMetronome();
-    if (!mounted || !_metronomeRunning) return;
+    if (!mounted ||
+        !_metronomeRunning ||
+        _ending ||
+        _finished ||
+        generation != _metronomeGeneration) {
+      return;
+    }
 
     unawaited(_metronome.tick());
-
-    _nextBeatNumber++;
     _scheduleNextBeat();
-  });
-}
+  }
 
-void _stopMetronome() {
-  _beatTimer?.cancel();
-  _beatTimer = null;
+  void _scheduleNextBeat() {
+    _beatTimer?.cancel();
 
-  _beatClock?.stop();
-  _beatClock = null;
-  _nextBeatNumber = 0;
+    if (!mounted ||
+        !_metronomeRunning ||
+        _ending ||
+        _finished) {
+      return;
+    }
 
-  if (!_metronomeRunning) return;
+    final Duration interval =
+        AppMetronome.beatInterval(widget.metronomeTempoBpm);
 
-  _metronomeRunning = false;
-  unawaited(_metronome.stop());
-}
+    if (interval.inMicroseconds <= 0) return;
+
+    final int generation = _metronomeGeneration;
+
+    _beatTimer = Timer(interval, () {
+      if (!mounted ||
+          !_metronomeRunning ||
+          _ending ||
+          _finished ||
+          generation != _metronomeGeneration) {
+        return;
+      }
+
+      unawaited(_metronome.tick());
+      _scheduleNextBeat();
+    });
+  }
+
+  void _stopMetronome() {
+    _metronomeGeneration++;
+
+    _beatTimer?.cancel();
+    _beatTimer = null;
+
+    if (!_metronomeRunning) return;
+
+    _metronomeRunning = false;
+    unawaited(_metronome.stop());
+  }
+
 
   void _onControllerChanged() {
     if (!mounted || _finished) return;
@@ -1177,6 +1073,8 @@ void _stopMetronome() {
 
   @override
   void dispose() {
+    _coach?.onCueStart = null;
+    _coach?.onCueComplete = null;
     _stopSessionInternals();
     unawaited(_metronome.dispose());
     if (_telemetryRecorder != null || _inMemoryRawStreamActive) {

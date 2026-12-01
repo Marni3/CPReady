@@ -17,6 +17,8 @@ class RecordingVoiceCoach implements VoiceCoach {
   @override
   Future<void> play(int cueCode) async {
     played.add(cueCode);
+    onCueStart?.call(cueCode);
+    onCueComplete?.call(cueCode);
   }
 
   @override

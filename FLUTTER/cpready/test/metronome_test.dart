@@ -16,13 +16,13 @@ import 'support/fake_session_repository.dart';
 import 'support/recording_metronome.dart';
 import 'support/recording_voice_coach.dart';
 
-CprMetrics _live({int count = 1, int prompt = 0}) => CprMetrics(
+CprMetrics _live({int count = 1, int prompt = 0, double depthCm = 5.5}) => CprMetrics(
       packetType: AppBleConfig.packetRealtime,
       recoilComplete: true,
       recoilPercentage: 100,
       rateCpm: 110,
-      depthCm: 5.5,
-      depthMm: 55,
+      depthCm: depthCm,
+      depthMm: depthCm * 10,
       ccfPercent: 90,
       audioPromptCode: prompt,
       totalCompressions: count,
@@ -170,10 +170,12 @@ void main() {
     await _startCompressions(tester, controller);
     expect(metronome.ticks, greaterThan(0));
 
-    controller.debugDeliver(
-      _live(count: 2, prompt: AppBleConfig.cuePushHarder),
-    );
-    await tester.pump();
+    for (int count = 2; count <= 4; count++) {
+      controller.debugDeliver(_live(count: count, depthCm: 3.8));
+      await tester.pump();
+      await tester.pump();
+      if (count < 4) expect(coach.played, isEmpty);
+    }
     expect(coach.played, contains(AppBleConfig.cuePushHarder));
 
     // The cue is speaking, and the beat keeps its own pace underneath it.

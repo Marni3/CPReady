@@ -167,8 +167,8 @@ void main() {
         );
       }
 
-      // Rate cues ARE allowed while unsteady: 5 slow strokes (80 CPM) trigger cueSpeedUp
-      for (int i = 10; i <= 13; i++) {
+      // Rate cues ARE allowed while unsteady: 3 slow strokes (80 CPM) trigger cueSpeedUp
+      for (int i = 10; i <= 11; i++) {
         now = now.add(const Duration(milliseconds: 600));
         expect(
           controller.evaluate(
@@ -181,15 +181,17 @@ void main() {
       now = now.add(const Duration(milliseconds: 600));
       expect(
         controller.evaluate(
-          _stroke(count: 14, depthCm: 3.8, rateCpm: 80, steady: false),
+          _stroke(count: 12, depthCm: 3.8, rateCpm: 80, steady: false),
           cadenceWarningActive: true,
         ),
         AppBleConfig.cueSpeedUp,
       );
 
-      // Once cadence stabilizes (after 5s cooldown), 5 consecutive shallow strokes trigger Push Harder
+      controller.markCuePlayed(AppBleConfig.cueSpeedUp);
+
+      // Once cadence stabilizes and the global cooldown expires, three shallow strokes trigger Push Harder.
       now = now.add(const Duration(seconds: 6));
-      for (int i = 15; i <= 18; i++) {
+      for (int i = 13; i <= 14; i++) {
         now = now.add(const Duration(milliseconds: 550));
         expect(
           controller.evaluate(
@@ -202,7 +204,7 @@ void main() {
       now = now.add(const Duration(milliseconds: 550));
       expect(
         controller.evaluate(
-          _stroke(count: 19, depthCm: 3.8, rateCpm: 110, steady: true),
+          _stroke(count: 15, depthCm: 3.8, rateCpm: 110, steady: true),
           cadenceWarningActive: false,
         ),
         AppBleConfig.cuePushHarder,
